@@ -1382,17 +1382,45 @@ function _downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-// GROUP-26-unzip (v1.30.0): .zip ファイルを JSZip で展開し、旧 JSON 形式と同構造の payload を組立てる
+// v1.52.2：zip の展開を JSZip から zip.js へ替えた。JSZip は 2GB を超える ZIP64 の zip で位置を
+// 負の数として読み「Corrupted zip ?」で失敗するため。zip.js は zip 全体をメモリに読まず、
+// Blob.slice で必要な所だけ読む。後続の処理を変えずに済むよう、JSZip と同じ
+// file(path) → async("string" | "uint8array") の形で返す薄い包みを作る。
+async function _openZipForImport(file) {
+  const ZJ = globalThis.zip;
+  ZJ.configure({ useWebWorkers: false }); // 拡張機能の CSP に合わせ、Worker を使わず同じ画面で展開する
+  const reader = new ZJ.ZipReader(new ZJ.BlobReader(file));
+  const entries = await reader.getEntries();
+  const byName = new Map();
+  for (const e of entries) {
+    if (!e.directory) byName.set(e.filename, e);
+  }
+  return {
+    file(path) {
+      const entry = byName.get(path);
+      if (!entry) return null;
+      return {
+        async async(type) {
+          if (type === "string") return entry.getData(new ZJ.TextWriter());
+          if (type === "uint8array") return entry.getData(new ZJ.Uint8ArrayWriter());
+          throw new Error(`未対応の読み出し形式: ${type}`);
+        },
+      };
+    },
+  };
+}
+
+// v1.30.0〜: .zip ファイルを展開し、旧 JSON 形式と同構造の payload を組立てる
 // 既存 importData の後続ロジック（_meta チェック／storage マージ／IDB サムネ復元）をそのまま流用可能にする
 async function _parseZipImport(file, log, logError) {
-  if (typeof JSZip === "undefined") {
-    logError("JSZip 未ロード（vendor/jszip.min.js 読み込み失敗）");
+  if (typeof globalThis.zip?.ZipReader !== "function") {
+    logError("zip.js 未ロード（vendor/zip-native.min.js 読み込み失敗）");
     return null;
   }
   log("🗜 zip 展開中...");
   let zip;
   try {
-    zip = await JSZip.loadAsync(file);
+    zip = await _openZipForImport(file);
   } catch (err) {
     logError(`zip 読込失敗: ${err?.message || String(err)}`);
     return null;
@@ -1566,7 +1594,7 @@ async function importData(e) {
 
   let parsed;
   try {
-    // GROUP-26-unzip (v1.30.0): .zip は分割形式として JSZip で展開、.json は従来の単一 JSON
+    // v1.30.0〜: .zip は分割形式として展開（v1.52.2 から zip.js）、.json は従来の単一 JSON
     if (file.name.toLowerCase().endsWith(".zip")) {
       parsed = await _parseZipImport(file, log, logError);
       if (!parsed) return; // エラーは helper 内で log 済
